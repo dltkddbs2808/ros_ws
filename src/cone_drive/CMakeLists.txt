@@ -10,12 +10,13 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
 
-# 24회 — 실행 파일 cone_drive. LaserScan(sensor_msgs)을 받는다
-# 24회 5단계 — TwistStamped(geometry_msgs)를 보낸다
+# 실행 파일 cone_drive (C++17, LaserScan + Odometry -> TwistStamped)
 add_executable(cone_drive src/cone_drive.cpp)
+target_compile_features(cone_drive PUBLIC cxx_std_17)
 target_link_libraries(cone_drive PRIVATE
-  rclcpp::rclcpp ${sensor_msgs_TARGETS} ${geometry_msgs_TARGETS})
+  rclcpp::rclcpp ${sensor_msgs_TARGETS} ${geometry_msgs_TARGETS} ${nav_msgs_TARGETS})
 
 # 만든 실행 파일을 ros2 run 이 찾는 자리에 설치한다
 install(TARGETS cone_drive
