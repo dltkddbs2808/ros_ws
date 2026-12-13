@@ -1,4 +1,4 @@
-// cone_drive — 고속 완주 모드: 직선·완만커브 최대속도(0.22m/s) 레코드라인 + 빠른 V코너 호 회전 (C++17)
+// cone_drive — 기본 원칙 기반: 근거리 좌/우 콘 안쪽 중심(M1->M2) 주행 + 코너 외벽 인식 회전 (C++17)
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -25,77 +25,77 @@ class ConeDrive : public rclcpp::Node
 public:
   ConeDrive()
   : Node("cone_drive"),
-    start_time_(this->now()),
-    corner_release_time_(this->now() - rclcpp::Duration::from_seconds(5.0)),
-    last_scan_time_(this->now())
+    last_scan_time_(this->now()),
+    first_scan_time_(this->now())
   {
-    // 앞 한 칸 콘 군집화 범위 + 연결 트랙 콘 범위
-    this->declare_parameter("min_x", 0.10);             // 앞 한 칸 최소 전방 거리 (m)
-    this->declare_parameter("max_x", 0.75);             // 앞 한 칸 최대 전방 거리 (m)
-    this->declare_parameter("max_y", 0.52);             // 앞 한 칸 좌우 폭 제한 (m)
-    this->declare_parameter("wide_max_r", 1.05);        // 다음 코스 트랙 콘 최대 탐색 반경 (m)
-    this->declare_parameter("connect_dist", 0.55);      // 트랙 콘 연결 최대 간격 (m, 예비콘·의자 차단)
-    this->declare_parameter("cluster_dist", 0.15);      // 같은 물체로 묶을 점 거리 (m, 흰 벽 쪼개짐 방지)
-    this->declare_parameter("max_cone_width", 0.18);    // 콘 1개 최대 폭 (m, 흰 벽·책상 제외)
-    this->declare_parameter("track_half_width", 0.25);  // 한쪽 콘만 보일 때 안쪽 오프셋 (m)
+    // 근거리 트랙 인식 범위 (건너편 트랙 오인식 방지를 위해 2칸 앞까지만 탐색)
+    this->declare_parameter("roi_x_min", -0.08);       // 측면 콘 유지 최소 X (m)
+    this->declare_parameter("roi_x_max", 0.92);        // 전방 탐색 최대 X (m, 약 2칸 앞)
+    this->declare_parameter("roi_y_max", 0.55);        // 좌우 탐색 최대 |Y| (m, 외부 물체 차단)
+    this->declare_parameter("cluster_dist", 0.14);     // 같은 콘으로 묶을 점 거리 (m)
+    this->declare_parameter("max_cone_width", 0.18);   // 콘 1개 최대 폭 (m, 벽/의자 제외)
+    this->declare_parameter("track_half_width", 0.25); // 도로 반폭 (m, 좌우 50cm 기준)
 
-    // 고속 주파 설정: 완만한 코너는 감속 없이 0.22m/s 돌파, 급격한 V코너만 빠르게 회전
-    this->declare_parameter("speed", 0.22);             // 최대 직진 속도 (m/s)
-    this->declare_parameter("kp", 2.2);                 // 조향 비례 게인
-    this->declare_parameter("max_angular", 1.75);       // 최대 회전 각속도 (rad/s)
-    this->declare_parameter("corner_detect_x", 0.34);   // 진짜 V코너 외벽 진입 거리 (m, 직선 오감지 방지)
-    this->declare_parameter("corner_corridor_y", 0.11); // V코너 감지 정면 중앙 통로 반폭 (m)
-    this->declare_parameter("front_stop_dist", 0.23);   // 정면 초근접 시 제자리 회전 거리 (m)
-    this->declare_parameter("cone_clearance", 0.20);    // 콘 밑판(14cm) 회피 반경 (m)
-    this->declare_parameter("angular_trim", 0.06);      // 우측 쏠림(배터리 무게 편향) 보정용 좌측 트림 (rad/s)
+    // 주행 제어 파라미터
+    this->declare_parameter("max_speed", 0.20);        // 직선 주행 속도 (m/s)
+    this->declare_parameter("min_curve_speed", 0.07);  // 커브 최소 전진 속도 (m/s)
+    this->declare_parameter("max_angular", 1.55);      // 최대 회전 각속도 (rad/s)
+    this->declare_parameter("heading_gain", 1.65);     // 조향 P 게인
+    this->declare_parameter("cone_clearance", 0.20);   // 콘 밑판(14cm) 근접 회피 반경 (m)
+    this->declare_parameter("blocker_x", 0.30);        // 정면 코너 외벽 감지 거리 (m)
+    this->declare_parameter("angular_trim", 0.06);     // 우측 쏠림 보정 트림 (rad/s)
+    this->declare_parameter("start_entry_sec", 0.8);   // 첫 스캔 수신 후 직진 진입 시간 (s)
 
-    min_x_ = this->get_parameter("min_x").as_double();
-    max_x_ = this->get_parameter("max_x").as_double();
-    max_y_ = this->get_parameter("max_y").as_double();
-    wide_max_r_ = this->get_parameter("wide_max_r").as_double();
-    connect_dist_ = this->get_parameter("connect_dist").as_double();
+    roi_x_min_ = this->get_parameter("roi_x_min").as_double();
+    roi_x_max_ = this->get_parameter("roi_x_max").as_double();
+    roi_y_max_ = this->get_parameter("roi_y_max").as_double();
     cluster_dist_ = this->get_parameter("cluster_dist").as_double();
     max_cone_width_ = this->get_parameter("max_cone_width").as_double();
     track_half_width_ = this->get_parameter("track_half_width").as_double();
 
-    speed_ = std::clamp(this->get_parameter("speed").as_double(), 0.0, 0.22);
-    kp_ = this->get_parameter("kp").as_double();
+    max_speed_ = std::clamp(this->get_parameter("max_speed").as_double(), 0.0, 0.22);
+    min_curve_speed_ = std::clamp(this->get_parameter("min_curve_speed").as_double(), 0.04, max_speed_);
     max_angular_ = std::clamp(this->get_parameter("max_angular").as_double(), 0.2, 2.84);
-    corner_detect_x_ = this->get_parameter("corner_detect_x").as_double();
-    corner_corridor_y_ = this->get_parameter("corner_corridor_y").as_double();
-    front_stop_dist_ = this->get_parameter("front_stop_dist").as_double();
+    heading_gain_ = this->get_parameter("heading_gain").as_double();
     cone_clearance_ = this->get_parameter("cone_clearance").as_double();
+    blocker_x_ = this->get_parameter("blocker_x").as_double();
     angular_trim_ = this->get_parameter("angular_trim").as_double();
+    start_entry_sec_ = this->get_parameter("start_entry_sec").as_double();
 
-    pts_.reserve(240);
-    all_cones_.reserve(32);
-    track_cones_.reserve(24);
+    pts_.reserve(260);
+    all_cones_.reserve(36);
+    track_cones_.reserve(30);
+    cones_.reserve(24);
 
     scan_sub_ = this->create_subscription<sensor_msgs::msg::LaserScan>(
       "/scan", rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::LaserScan::ConstSharedPtr msg) {
+        const rclcpp::Time now = this->now();
+        if (!has_first_scan_) {
+          has_first_scan_ = true;
+          first_scan_time_ = now;
+        }
         latest_scan_ = std::move(msg);
-        last_scan_time_ = this->now();
+        last_scan_time_ = now;
       });
     cmd_pub_ = this->create_publisher<geometry_msgs::msg::TwistStamped>("/cmd_vel", 10);
     timer_ = this->create_wall_timer(50ms, [this]() { on_timer(); });
 
     RCLCPP_INFO(
       this->get_logger(),
-      "cone_drive(M1->M2 고속+완주정지) 시작 | speed=%.2fm/s, max_w=%.2f, corner_x=%.2fm",
-      speed_, max_angular_, corner_detect_x_);
+      "cone_drive(기본 안쪽 중심선 M1->M2 모드) 시작 | ROI x=[%.2f, %.2f] |y|<=%.2f, v=[%.2f, %.2f]m/s",
+      roi_x_min_, roi_x_max_, roi_y_max_, min_curve_speed_, max_speed_);
   }
 
   void publish_stop()
   {
     prev_v_ = 0.0;
     prev_w_ = 0.0;
-    corner_turn_dir_ = 0;
-    corner_repositioning_ = false;
-    reposition_time_ = 0.0;
-    last_corner_dir_ = 0;
-    turned_angle_ = 0.0;
-    track_bias_ = 0.0;
+    curve_hint_ = 0.0;
+    corner_dir_ = 0;
+    corner_turn_ticks_ = 0;
+    corner_cooldown_ticks_ = 0;
+    no_next_gate_ticks_ = 0;
     geometry_msgs::msg::TwistStamped cmd;
     cmd.header.stamp = this->now();
     cmd.header.frame_id = "base_link";
@@ -113,425 +113,402 @@ private:
 
     if (finished_) {
       publish_stop();
-      RCLCPP_INFO_THROTTLE(
-        this->get_logger(), *this->get_clock(), 1000,
-        "완주 정지 유지 (%s)", finish_reason_);
+      RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1500, "완주 정지 유지");
       return;
     }
 
-    cluster_track_cones(*latest_scan_);
-
-    // 1. 현재 콘 쌍(L1, R1 -> 중점 M1)과 다음 콘 쌍(L2, R2 -> 중점 M2)을 기하학적으로 엄격히 매칭
-    //    (앞뒤 간격 40cm를 좌우 폭 50cm 길로 착각하는 오류 원천 차단)
-    struct Gate
-    {
-      Point l;
-      Point r;
-      Point mid;
-      std::size_t li;
-      std::size_t ri;
-    };
-
-    std::optional<Gate> gate1;
-    std::optional<Gate> gate2;
-    double best_g1_score = std::numeric_limits<double>::max();
-
-    for (std::size_t i = 0; i < track_cones_.size(); ++i) {
-      const auto & a = track_cones_[i];
-      if (a.x < min_x_ || a.x > 0.75 || std::abs(a.y) > 0.58) { continue; }
-      for (std::size_t j = i + 1; j < track_cones_.size(); ++j) {
-        const auto & b = track_cones_[j];
-        if (b.x < min_x_ || b.x > 0.75 || std::abs(b.y) > 0.58) { continue; }
-
-        const bool a_is_left = (a.y >= b.y);
-        const Point & lc = a_is_left ? a : b;
-        const Point & rc = a_is_left ? b : a;
-        const std::size_t li = a_is_left ? i : j;
-        const std::size_t ri = a_is_left ? j : i;
-
-        // 반드시 로봇 기준 왼쪽(y > +0.05)과 오른쪽(y < -0.05)에 각각 1개씩 있어야 함
-        if (lc.y < 0.05 || rc.y > -0.05) { continue; }
-
-        const double dy = lc.y - rc.y;
-        const double dx = std::abs(lc.x - rc.x);
-        const double dist = std::hypot(dx, dy);
-
-        // 진짜 좌우 콘 쌍(50cm): 거리 42~66cm, 좌우차 >= 36cm, 앞뒤차 <= 24cm (40cm 앞뒤 콘 배제)
-        if (dist < 0.42 || dist > 0.66 || dy < 0.36 || dx > 0.24) { continue; }
-
-        const Point mid{0.5 * (lc.x + rc.x), 0.5 * (lc.y + rc.y)};
-        if (mid.x < 0.14) { continue; }
-        // 로봇 정면에 가장 가깝고 중앙에 가까운 현재 콘 쌍 선택
-        const double score = mid.x + 0.35 * std::abs(mid.y);
-        if (score < best_g1_score) {
-          best_g1_score = score;
-          gate1 = Gate{lc, rc, mid, li, ri};
-        }
-      }
+    // 첫 스캔 수신 후 start_entry_sec_ 동안 출발선 안쪽으로 직진 진입
+    if ((now - first_scan_time_).seconds() < start_entry_sec_) {
+      const double cmd_v = 0.78 * max_speed_ + 0.22 * prev_v_;
+      const double cmd_w = angular_trim_;
+      prev_v_ = cmd_v;
+      prev_w_ = cmd_w;
+      publish_cmd(now, cmd_v, cmd_w);
+      RCLCPP_INFO_THROTTLE(
+        this->get_logger(), *this->get_clock(), 500,
+        "출발 직진 진입 | 경과=%.1f/%.1fs | 속도=(%.2f,%.2f)",
+        (now - first_scan_time_).seconds(), start_entry_sec_, cmd_v, cmd_w);
+      return;
     }
 
-    if (gate1) {
-      // Gate 1의 좌/우 벽 방향을 따라 이어지는 다음 콘 쌍(L2, R2 -> 중점 M2) 탐색
-      // Gate 1 진행 방향 법선 벡터(R1->L1을 시계방향 90도 회전 = 전방)
-      const double g1_vx = gate1->l.x - gate1->r.x;
-      const double g1_vy = gate1->l.y - gate1->r.y;
-      const double g1_len = std::hypot(g1_vx, g1_vy);
-      const double fwd_x = g1_vy / g1_len;
-      const double fwd_y = -g1_vx / g1_len;
+    // 1. 근거리 ROI 안의 콘만 군집화 (건너편 트랙 차단)
+    cluster_local_cones(*latest_scan_);
 
-      double best_g2_dist = std::numeric_limits<double>::max();
-      for (std::size_t i = 0; i < track_cones_.size(); ++i) {
-        for (std::size_t j = 0; j < track_cones_.size(); ++j) {
-          if (i == j) { continue; }
-          // 두 콘 모두 Gate 1과 같으면 제외 (최소 1개 이상 새 콘, 정상 직선은 둘 다 새 콘)
-          if (i == gate1->li && j == gate1->ri) { continue; }
-          if (i == gate1->ri || j == gate1->li) { continue; }
-
-          const Point & l2 = track_cones_[i];
-          const Point & r2 = track_cones_[j];
-
-          // 다음 게이트 폭(L2-R2): 42~68cm
-          const double w2 = std::hypot(l2.x - r2.x, l2.y - r2.y);
-          if (w2 < 0.42 || w2 > 0.68) { continue; }
-
-          // 왼쪽 벽(L1->L2) 및 오른쪽 벽(R1->R2) 간격: 0(코너 축 공유) 또는 24~60cm
-          const double dl = std::hypot(l2.x - gate1->l.x, l2.y - gate1->l.y);
-          const double dr = std::hypot(r2.x - gate1->r.x, r2.y - gate1->r.y);
-          const bool l_ok = (i == gate1->li) || (dl >= 0.24 && dl <= 0.60);
-          const bool r_ok = (j == gate1->ri) || (dr >= 0.24 && dr <= 0.60);
-          if (!l_ok || !r_ok) { continue; }
-
-          const Point m2{0.5 * (l2.x + r2.x), 0.5 * (l2.y + r2.y)};
-          const double mvx = m2.x - gate1->mid.x;
-          const double mvy = m2.y - gate1->mid.y;
-          const double m_dist = std::hypot(mvx, mvy);
-          if (m_dist < 0.18 || m_dist > 0.62) { continue; }
-
-          // M2는 반드시 M1의 전방 방향에 있어야 함
-          const double forward_proj = mvx * fwd_x + mvy * fwd_y;
-          if (forward_proj < 0.12) { continue; }
-
-          // 방향 일관성(외적 > 0): L2가 진행방향(M1->M2)의 왼쪽, R2가 오른쪽에 있어야 함
-          const double g2_vx = l2.x - r2.x;
-          const double g2_vy = l2.y - r2.y;
-          const double cross = mvx * g2_vy - mvy * g2_vx;
-          if (cross < 0.08) { continue; }
-
-          if (m_dist < best_g2_dist) {
-            best_g2_dist = m_dist;
-            gate2 = Gate{l2, r2, m2, i, j};
-          }
-        }
-      }
-    }
-
-    // 보조용 앞 한 칸 좌/우 최근접 콘 & 정면 차단 콘 탐색
-    std::optional<Point> left_cone;
-    std::optional<Point> right_cone;
-    double best_l = std::numeric_limits<double>::max();
-    double best_r = std::numeric_limits<double>::max();
-
-    bool front_corridor_blocked = false;
-    double min_block_x = std::numeric_limits<double>::max();
+    // 2. 전방 콘 개수 및 정면 초근접 외벽(blocker) 감지 (안쪽 피벗 콘 오감지 방지를 위해 |y|<0.12m만)
+    int forward_cones = 0;
+    double min_blocker_x = std::numeric_limits<double>::max();
     double blocker_y = 0.0;
-
-    // 2. 연결 트랙 콘 좌/우 분포 및 전방 시야(레코드라인) 계산
-    double left_score = 0.0;
-    double right_score = 0.0;
-    double far_sum_x = 0.0;
-    double far_sum_y = 0.0;
-    int far_cnt = 0;
-
-    for (const auto & c : track_cones_) {
-      if (c.x >= min_x_ && c.x <= max_x_ && std::abs(c.y) <= max_y_) {
-        const double d = std::hypot(c.x, c.y);
-        if (c.y > 0.0 && d < best_l) {
-          best_l = d;
-          left_cone = c;
-        } else if (c.y < 0.0 && d < best_r) {
-          best_r = d;
-          right_cone = c;
-        }
-      }
-
-      // 게이트가 끊긴 V코너에서는 감지 폭을 넓혀 외벽을 놓치지 않고, 게이트 유지 직선에서는 좁게 유지
-      const double det_x = gate1 ? corner_detect_x_ : 0.40;
-      const double det_y = gate1 ? corner_corridor_y_ : 0.15;
-      if (c.x >= 0.08 && c.x < det_x && std::abs(c.y) < det_y) {
-        front_corridor_blocked = true;
-        if (c.x < min_block_x) {
-          min_block_x = c.x;
+    for (const auto & c : cones_) {
+      if (c.x > 0.05) { ++forward_cones; }
+      if (c.x >= 0.08 && c.x < 0.36 && std::abs(c.y) < 0.12) {
+        if (c.x < min_blocker_x) {
+          min_blocker_x = c.x;
           blocker_y = c.y;
         }
       }
-
-      if (c.x >= 0.05 && std::abs(c.y) >= 0.16) {
-        const double w = (std::abs(c.y) >= 0.28) ? 1.0 : 0.5;
-        if (c.y > 0.0) {
-          left_score += w;
-        } else {
-          right_score += w;
-        }
-      }
-
-      if (c.x >= 0.28 && c.x <= 1.00) {
-        far_sum_x += c.x;
-        far_sum_y += c.y;
-        ++far_cnt;
-      }
     }
 
-    const double instant_diff = left_score - right_score;
-    track_bias_ = 0.78 * track_bias_ + 0.22 * instant_diff;
-    const double combined_diff = instant_diff + 0.60 * track_bias_;
-    const double far_avg_y = (far_cnt > 0) ? (far_sum_y / static_cast<double>(far_cnt)) : 0.0;
-
-    // 2.5 끝점 완주 및 180도 역주행 방지 판정
-    int forward_cone_cnt = 0;
-    for (const auto & c : track_cones_) {
-      if (c.x > 0.12) { ++forward_cone_cnt; }
-    }
-    if (gate1) {
-      ++gate_seen_ticks_;
-    }
-
-    if (gate_seen_ticks_ >= 40) {  // 최소 2초 이상 정상 게이트 주행 이후부터 끝점 판정 활성화
-      if (forward_cone_cnt == 0) {
-        no_cone_time_ += 0.05;
-      } else {
-        no_cone_time_ = 0.0;
-      }
-
-      if (!gate1 && front_wall_ahead_ && forward_cone_cnt <= 2) {
-        dead_end_time_ += 0.05;
-      } else {
-        dead_end_time_ = 0.0;
-      }
-
-      if (no_cone_time_ >= 0.80) {
+    // 완주 정지 판정 (최소 5초 주행 후 전방 콘이 1.2초간 완전히 없을 때)
+    if (forward_cones > 0) {
+      ++valid_ticks_;
+      no_cone_time_ = 0.0;
+    } else if (valid_ticks_ >= 100) {
+      no_cone_time_ += 0.05;
+      if (no_cone_time_ >= 1.20) {
         finished_ = true;
-        finish_reason_ = "전방 콘 없음";
-      } else if (dead_end_time_ >= 0.30) {
-        finished_ = true;
-        finish_reason_ = "끝점 벽/박스 도달";
-      }
-
-      if (finished_) {
         publish_stop();
-        RCLCPP_INFO(this->get_logger(), "완주 정지! 사유: %s", finish_reason_);
+        RCLCPP_INFO(this->get_logger(), "완주 정지! (전방 콘 없음)");
         return;
       }
     }
 
-    // 3. V코너 회전 래치 관리 (빠른 이탈 + 1.5초 이내 재진입 시 같은 방향 유지로 좌우 핑퐁 제거)
-    if (corner_turn_dir_ != 0 && !corner_repositioning_) {
-      turned_angle_ += std::abs(prev_w_) * 0.05;
-      const bool has_pair = gate1.has_value();
-      if (turned_angle_ >= 1.25 ||
-        (!front_corridor_blocked && turned_angle_ >= 0.75 && (has_pair || turned_angle_ >= 1.00)))
-      {
-        last_corner_dir_ = corner_turn_dir_;
-        corner_turn_dir_ = 0;
-        turned_angle_ = 0.0;
-        corner_release_time_ = now;
+    // 3. 현재 게이트(L1, R1) 탐색: 가장 가까운 좌/우 콘 1개씩
+    const auto l1_idx = find_near_side_cone(true);
+    const auto r1_idx = find_near_side_cone(false);
+
+    // 4. 다음 게이트(L2, R2) 탐색: L1/R1에서 40cm 앞(0.22~0.56m)에 이어진 콘 1개씩
+    const auto l2_idx = l1_idx ? find_next_wall_cone(*l1_idx, r1_idx) : std::nullopt;
+    const auto r2_idx = r1_idx ? find_next_wall_cone(*r1_idx, l1_idx) : std::nullopt;
+
+    // 5. 현재 중심점 M1 & 다음 중심점 M2 계산 (양쪽 콘 중점을 최우선으로 신뢰)
+    const bool has_both_1 = (l1_idx.has_value() && r1_idx.has_value());
+    std::optional<Point> m1;
+    if (has_both_1) {
+      const Point & lp = cones_[*l1_idx];
+      const Point & rp = cones_[*r1_idx];
+      m1 = Point{0.5 * (lp.x + rp.x), 0.5 * (lp.y + rp.y)};
+    } else if (l1_idx) {
+      const Point & lp = cones_[*l1_idx];
+      // 좌측 콘만 보일 때(우측 커브 진입 등) 좌측 벽 쪽(+y)으로 절대 쏠리지 않도록 <= 0.0 제한
+      const double y_safe = std::clamp(lp.y - track_half_width_, -0.22, 0.0);
+      m1 = Point{std::max(0.24, lp.x), y_safe};
+    } else if (r1_idx) {
+      const Point & rp = cones_[*r1_idx];
+      // 우측 콘만 보일 때(좌측 커브 진입 등) 우측 벽 쪽(-y)으로 절대 쏠리지 않도록 >= 0.0 제한
+      const double y_safe = std::clamp(rp.y + track_half_width_, 0.0, 0.22);
+      m1 = Point{std::max(0.24, rp.x), y_safe};
+    }
+
+    std::optional<Point> m2;
+    if (l2_idx && r2_idx) {
+      const Point & lp2 = cones_[*l2_idx];
+      const Point & rp2 = cones_[*r2_idx];
+      const double w = std::hypot(lp2.x - rp2.x, lp2.y - rp2.y);
+      // 커브 구간에서 대각선 쌍 폭이 넓어지는 점을 감안해 0.85m까지 허용
+      if (w >= 0.32 && w <= 0.85) {
+        m2 = Point{0.5 * (lp2.x + rp2.x), 0.5 * (lp2.y + rp2.y)};
+      }
+    }
+    // 단벽 M2 추정: (1) M1이 단벽이거나, (2) 외벽이 진행 방향 안쪽으로 꺾여 들어올 때(코너 확실)만 허용
+    if (!m2 && l1_idx && l2_idx) {
+      const Point & p1 = cones_[*l1_idx];
+      const Point & p2 = cones_[*l2_idx];
+      const bool bending_inward = (p2.y < p1.y - 0.05);  // 좌측 벽이 우측(안쪽)으로 꺾임 -> 우회전 코너
+      if (!has_both_1 || bending_inward) {
+        const double dx = p2.x - p1.x;
+        const double dy = p2.y - p1.y;
+        const double len = std::hypot(dx, dy);
+        if (len > 1e-3) {
+          const double nx = dy / len;
+          const double ny = -dx / len;
+          m2 = Point{p2.x + track_half_width_ * nx, p2.y + track_half_width_ * ny};
+        }
+      }
+    }
+    if (!m2 && r1_idx && r2_idx) {
+      const Point & p1 = cones_[*r1_idx];
+      const Point & p2 = cones_[*r2_idx];
+      const bool bending_inward = (p2.y > p1.y + 0.05);  // 우측 벽이 좌측(안쪽)으로 꺾임 -> 좌회전 코너
+      if (!has_both_1 || bending_inward) {
+        const double dx = p2.x - p1.x;
+        const double dy = p2.y - p1.y;
+        const double len = std::hypot(dx, dy);
+        if (len > 1e-3) {
+          const double nx = -dy / len;
+          const double ny = dx / len;
+          m2 = Point{p2.x + track_half_width_ * nx, p2.y + track_half_width_ * ny};
+        }
       }
     }
 
-    const bool in_start_gate = (now - start_time_).seconds() < 2.0;
-    const double since_release = (now - corner_release_time_).seconds();
-    const bool allow_latch =
-      !in_start_gate && ((since_release > 0.80) || (front_corridor_blocked && min_block_x < 0.20));
-    if (corner_turn_dir_ == 0 && front_corridor_blocked && allow_latch) {
-      if (since_release < 1.50 && last_corner_dir_ != 0) {
-        // 같은 V코너에서 직후 재진입 시 반대 방향으로 뒤집히는 핑퐁 방지
-        corner_turn_dir_ = last_corner_dir_;
-      } else if (std::abs(combined_diff) >= 0.6) {
-        corner_turn_dir_ = (combined_diff > 0.0) ? 1 : -1;
-      } else if (std::abs(far_avg_y) > 0.06) {
-        corner_turn_dir_ = (far_avg_y >= 0.0) ? 1 : -1;
-      } else {
-        corner_turn_dir_ = (blocker_y >= 0.0) ? -1 : 1;
-      }
-      turned_angle_ = 0.0;
-      // V코너 진입 시 바로 돌지 않고, 콘에 가까우면 먼저 위치 조정(짧은 후진) 단계 진입
-      corner_repositioning_ = true;
-      reposition_time_ = 0.0;
+    // 6. 커브 굴곡도(좌우 비대칭) & 안쪽/바깥쪽 콘 개수 분석
+    //    - 우회전 커브: 좌측(외곽) 콘이 더 많고(local_L > local_R), 벽이 우측(Δy < 0)으로 굴곡
+    //    - 좌회전 커브: 우측(외곽) 콘이 더 많고(local_R > local_L), 벽이 좌측(Δy > 0)으로 굴곡
+    int local_left = 0;
+    int local_right = 0;
+    for (const auto & c : cones_) {
+      if (c.x < 0.02 || c.x > 0.85) { continue; }
+      if (c.y > 0.08) { ++local_left; }
+      if (c.y < -0.08) { ++local_right; }
     }
 
-    double target_x = 0.45;
-    double target_y = 0.0;
-    double heading = 0.0;
-    double raw_w = 0.0;
-    double target_v = speed_;
-    const char * state = "콘 없음(최대 직진)";
+    // 벽 굴곡도(wall_bend): L1->L2, R1->R2의 y 변화량 (+면 좌회전 굴곡, -면 우회전 굴곡)
+    double bend_sum = 0.0;
+    int bend_cnt = 0;
+    if (l1_idx && l2_idx) {
+      bend_sum += (cones_[*l2_idx].y - cones_[*l1_idx].y);
+      ++bend_cnt;
+    }
+    if (r1_idx && r2_idx) {
+      bend_sum += (cones_[*r2_idx].y - cones_[*r1_idx].y);
+      ++bend_cnt;
+    }
+    const double wall_bend = (bend_cnt > 0) ? (bend_sum / static_cast<double>(bend_cnt)) : 0.0;
 
-    if (corner_turn_dir_ != 0) {
-      // 안쪽 콘 밑판 밟힘 방지 거리 체크
-      double inner_min_d = std::numeric_limits<double>::max();
-      for (const auto & c : track_cones_) {
-        if (c.x >= -0.05 && c.x <= 0.28 && (c.y * static_cast<double>(corner_turn_dir_) > 0.0)) {
-          inner_min_d = std::min(inner_min_d, std::hypot(c.x, c.y));
-        }
-      }
+    // 현재 게이트 좌우 비대칭(gate_asym = L1.y + R1.y): +면 왼쪽이 넓음(좌회전), -면 오른쪽이 넓음(우회전)
+    const double gate_asym = has_both_1 ? (cones_[*l1_idx].y + cones_[*r1_idx].y) : 0.0;
 
-      if (corner_repositioning_) {
-        const bool need_backoff =
-          (front_corridor_blocked && min_block_x < 0.25) || (inner_min_d < 0.21);
-        if (!need_backoff || rear_blocked_ || reposition_time_ >= 0.35) {
-          corner_repositioning_ = false;
-        } else {
-          reposition_time_ += 0.05;
-          target_v = -0.10;
-          raw_w = 0.0;
-          target_x = 0.35;
-          target_y = static_cast<double>(corner_turn_dir_) * 0.35;
-          heading = 0.0;
-          state = "V코너 위치 조정(후진)";
-        }
-      }
+    // 코너 진입 전 굴곡/비대칭 신호를 부드럽게 누적 기억
+    if (bend_cnt > 0 || has_both_1) {
+      const double inst_hint = 0.65 * wall_bend + 0.35 * gate_asym;
+      curve_hint_ = 0.40 * inst_hint + 0.60 * curve_hint_;
+    }
 
-      if (!corner_repositioning_) {
-        const bool too_close =
-          (front_corridor_blocked && (min_block_x < front_stop_dist_)) || (inner_min_d < 0.20);
-        target_v = too_close ? 0.0 : 0.08;
-        raw_w = static_cast<double>(corner_turn_dir_) * max_angular_;
-        target_x = 0.35;
-        target_y = static_cast<double>(corner_turn_dir_) * 0.35;
-        heading = std::atan2(target_y, target_x);
-        if (too_close) {
-          state = (corner_turn_dir_ > 0) ? "V코너 제자리 좌회전" : "V코너 제자리 우회전";
-        } else {
-          state = (corner_turn_dir_ > 0) ? "V코너 고속 호 좌회전" : "V코너 고속 호 우회전";
-        }
-      }
+    if (corner_cooldown_ticks_ > 0) {
+      --corner_cooldown_ticks_;
+    }
+
+    const bool has_next_gate = (l2_idx.has_value() || r2_idx.has_value());
+    if (!has_next_gate) {
+      ++no_next_gate_ticks_;
     } else {
-      bool outer_wall_turn = false;
-      if (gate1) {
-        if (gate2 && !in_start_gate) {
-          // 현재 콘 쌍 중점(M1)과 다음 콘 쌍 중점(M2)을 최단 직선으로 잇는 경로 추종
-          const Point & m1 = gate1->mid;
-          const Point & m2 = gate2->mid;
-          if (m1.x <= 0.25) {
-            // M1 통과 직전/직후에는 M2를 향해 최단 직선으로 직진
-            target_x = std::max(0.32, m2.x);
-            target_y = m2.y;
-          } else {
-            // M1 접근 중에는 M1->M2 선분 위 전방 주시점(0.42m)을 추종해 최단거리로 연결
-            const double seg_dx = m2.x - m1.x;
-            const double seg_dy = m2.y - m1.y;
-            const double seg_len = std::hypot(seg_dx, seg_dy);
-            const double t = (seg_len > 1e-3)
-              ? std::clamp((0.42 - std::hypot(m1.x, m1.y)) / seg_len, 0.0, 1.0)
-              : 0.0;
-            target_x = std::max(0.32, m1.x + t * seg_dx);
-            target_y = m1.y + t * seg_dy;
-          }
-          state = "M1->M2 최단경로 주행";
-        } else {
-          target_x = std::max(0.35, gate1->mid.x);
-          target_y = gate1->mid.y;
-          state = in_start_gate ? "출발 진입(직진)" : "M1 게이트 주행";
-        }
-      } else if (left_cone && right_cone) {
-        target_x = std::max(0.38, 0.5 * (left_cone->x + right_cone->x));
-        target_y = 0.5 * (left_cone->y + right_cone->y);
-        state = "좌우 보조 중앙";
-      } else if (left_cone) {
-        if (left_cone->x < 0.45 && combined_diff > 1.0) {
-          target_x = 0.36;
-          target_y = std::clamp(far_avg_y, 0.22, 0.35);
-          state = "좌측 인코너 — 좌회전";
-        } else {
-          // 게이트가 끊기고 좌측 외벽만 보이면 회전 반경을 줄여 확실히 우회전
-          target_x = 0.35;
-          target_y = std::min(left_cone->y - (track_half_width_ + 0.08), -0.26);
-          outer_wall_turn = true;
-          state = "좌측 외벽 기준 우회전";
-        }
-      } else if (right_cone) {
-        if (right_cone->x < 0.45 && combined_diff < -1.0) {
-          target_x = 0.36;
-          target_y = std::clamp(far_avg_y, -0.35, -0.22);
-          state = "우측 인코너 — 우회전";
-        } else {
-          // 게이트가 끊기고 우측 외벽만 보이면 회전 반경을 줄여 확실히 좌회전 (2번 V코너 이탈 방지)
-          target_x = 0.35;
-          target_y = std::max(right_cone->y + (track_half_width_ + 0.08), 0.26);
-          outer_wall_turn = true;
-          state = "우측 외벽 기준 좌회전";
-        }
-      } else if (far_cnt > 0) {
-        target_x = std::max(0.38, far_sum_x / static_cast<double>(far_cnt));
-        target_y = std::clamp(far_avg_y, -0.32, 0.32);
-        state = "다음 코스 추종";
-      }
+      no_next_gate_ticks_ = 0;
+    }
 
-      // 콘 밑판(14cm) + 바퀴 폭 고려: 0.20m 이내로 근접한 콘만 부드럽게 밀어냄
-      double avoid_bias = 0.0;
-      for (const auto & c : track_cones_) {
-        if (c.x < 0.02 || c.x > max_x_) { continue; }
-        const double d = std::hypot(c.x, c.y);
-        if (d < cone_clearance_) {
-          const double ratio = (cone_clearance_ - d) / cone_clearance_;
-          avoid_bias += (c.y >= 0.0) ? -0.55 * ratio : 0.55 * ratio;
-        }
-      }
+    // 새 통로 정렬 완료 여부: 좌/우 콘이 양쪽에 모두 보이고(L1, R1) 정면이 비어 있을 때
+    const bool corridor_aligned =
+      has_both_1 && has_next_gate && (min_blocker_x >= blocker_x_ + 0.04);
 
-      heading = std::atan2(target_y, target_x) + std::clamp(avoid_bias, -0.55, 0.55);
-      raw_w = std::clamp(kp_ * heading, -max_angular_, max_angular_);
+    // 90도 코너 진입 조건 (콘이 있을 때만 발동, 쿨다운 중 재발동 금지)
+    const bool start_corner =
+      !cones_.empty() && (corner_dir_ == 0) && (corner_cooldown_ticks_ == 0) &&
+      (min_blocker_x < blocker_x_ ||
+      ((no_next_gate_ticks_ >= 2) &&
+      (std::abs(curve_hint_) > 0.06 || std::abs(local_left - local_right) >= 2)));
 
-      // 20도(0.35rad) 이하 완만 커브까지는 최대속도 0.22 m/s 유지, 외벽 회전·급커브에서만 감속
-      const double abs_h = std::abs(heading);
-      if (abs_h <= 0.35) {
-        target_v = speed_;
+    // 코너 회전 유지 조건: 최소 0.35초(7틱), 최대 1.1초(22틱, 약 88도) 엄격 제한
+    bool in_corner_turn = false;
+    if (corner_dir_ != 0) {
+      if (corner_turn_ticks_ >= 22 || (corner_turn_ticks_ >= 7 && corridor_aligned)) {
+        corner_dir_ = 0;
+        corner_turn_ticks_ = 0;
+        corner_cooldown_ticks_ = 20;  // 1.0초간 새 통로로 직진 진입 보장
+        curve_hint_ = 0.0;
       } else {
-        const double ratio = std::clamp((abs_h - 0.35) / 0.45, 0.0, 1.0);
-        target_v = speed_ - ratio * (speed_ - 0.12);
-      }
-      if (outer_wall_turn) {
-        target_v = std::min(target_v, 0.12);
+        in_corner_turn = true;
       }
     }
 
-    const double cmd_v = (target_v == 0.0) ? 0.0 : (0.80 * target_v + 0.20 * prev_v_);
-    // 전진 시 뒤쪽 배터리 무게 편향에 의한 우측 쏠림 보정(angular_trim_) 적용
+    double target_x = 0.38;
+    double target_y = 0.0;
+    double target_v = max_speed_;
+    double raw_w = 0.0;
+    double heading = 0.0;
+    const char * state = "전방 탐색 직진";
+
+    if (start_corner || in_corner_turn) {
+      if (corner_dir_ == 0) {
+        // 코너 회전 방향 결정 우선순위:
+        // 1) 정면 외벽 콘(blocker_y)의 반대쪽 (절대 외벽 쪽으로 돌지 않음)
+        // 2) 현재 게이트 좌우 비대칭(gate_asym: 더 넓게 열린 쪽)
+        // 3) 코너 진입 전 감지한 벽 굴곡 방향(curve_hint_)
+        // 4) 안쪽 코너는 콘 개수가 더 적음 (local_left < local_right -> 좌회전, 반대 -> 우회전)
+        if (min_blocker_x < blocker_x_ && std::abs(blocker_y) > 0.04) {
+          corner_dir_ = (blocker_y >= 0.0) ? -1 : 1;
+        } else if (std::abs(gate_asym) > 0.08) {
+          corner_dir_ = (gate_asym >= 0.0) ? 1 : -1;
+        } else if (std::abs(curve_hint_) > 0.05) {
+          corner_dir_ = (curve_hint_ >= 0.0) ? 1 : -1;
+        } else if (local_left != local_right) {
+          corner_dir_ = (local_left < local_right) ? 1 : -1;
+        } else if (l1_idx && !r1_idx) {
+          corner_dir_ = -1;
+        } else {
+          corner_dir_ = 1;
+        }
+        corner_turn_ticks_ = 0;
+      }
+      ++corner_turn_ticks_;
+      // 정면 20cm 초근접이 아니면 0.08m/s 저속 호 회전으로 안쪽 피벗 콘을 부드럽게 통과
+      target_v = (min_blocker_x < 0.20) ? 0.0 : 0.08;
+      raw_w = static_cast<double>(corner_dir_) * 1.35;
+      target_x = 0.28;
+      target_y = static_cast<double>(corner_dir_) * 0.28;
+      heading = std::atan2(target_y, target_x);
+      state = (corner_dir_ > 0) ? "코너 감지 좌회전" : "코너 감지 우회전";
+    } else {
+
+      if (m1 || m2) {
+        if (m1 && m2) {
+          // 현재 중앙(M1)을 유지하면서 다음 칸 코너 중앙(M2)으로 부드럽게 선행 조향
+          target_x = 0.40 * m1->x + 0.60 * m2->x;
+          target_y = 0.40 * m1->y + 0.60 * m2->y;
+          state = "M1->M2 중심 주행";
+        } else if (m1) {
+          target_x = m1->x;
+          target_y = m1->y;
+          state = "M1 단일게이트 중심";
+        } else {
+          target_x = m2->x;
+          target_y = m2->y;
+          state = "M2 전방 중심";
+        }
+
+        target_x = std::max(0.22, target_x);
+        const double avoid_bias = compute_cone_clearance_bias();
+        // 벽 굴곡(wall_bend)이 뚜렷하면 커브 진입 전에 미리 선행 조향 + 조기 감속
+        const double bend_ff = (std::abs(wall_bend) > 0.07)
+          ? std::clamp(0.75 * wall_bend, -0.30, 0.30) : 0.0;
+        const double dist2 = std::max(0.06, target_x * target_x + target_y * target_y);
+        const double curvature = 2.0 * target_y / dist2;
+        heading = std::atan2(target_y, target_x) + avoid_bias + bend_ff;
+
+        const double abs_h = std::max(std::abs(heading), 1.4 * std::abs(wall_bend));
+        if (abs_h <= 0.18) {
+          target_v = max_speed_;
+        } else if (abs_h >= 0.72) {
+          target_v = 0.05;
+        } else {
+          const double ratio = (abs_h - 0.18) / (0.72 - 0.18);
+          target_v = max_speed_ - ratio * (max_speed_ - min_curve_speed_);
+        }
+        raw_w = std::clamp(
+          target_v * curvature + heading_gain_ * heading,
+          -max_angular_, max_angular_);
+      } else {
+        target_v = 0.12;
+        raw_w = 0.0;
+        curve_hint_ *= 0.85;
+        state = "전방 탐색 저속직진";
+      }
+    }
+
+    const double cmd_v = (target_v == 0.0) ? 0.0 : (0.78 * target_v + 0.22 * prev_v_);
     const double trim = (cmd_v > 0.05) ? angular_trim_ : 0.0;
-    const double cmd_w = std::clamp(0.80 * raw_w + 0.20 * prev_w_ + trim, -max_angular_, max_angular_);
+    const double cmd_w = std::clamp(0.78 * raw_w + 0.22 * prev_w_ + trim, -max_angular_, max_angular_);
     prev_v_ = cmd_v;
     prev_w_ = cmd_w;
 
-    geometry_msgs::msg::TwistStamped cmd;
-    cmd.header.stamp = now;
-    cmd.header.frame_id = "base_link";
-    cmd.twist.linear.x = cmd_v;
-    cmd.twist.angular.z = cmd_w;
-    cmd_pub_->publish(cmd);
+    publish_cmd(now, cmd_v, cmd_w);
 
+    const double l1x = l1_idx ? cones_[*l1_idx].x : 0.0;
+    const double l1y = l1_idx ? cones_[*l1_idx].y : 0.0;
+    const double r1x = r1_idx ? cones_[*r1_idx].x : 0.0;
+    const double r1y = r1_idx ? cones_[*r1_idx].y : 0.0;
     RCLCPP_INFO_THROTTLE(
       this->get_logger(), *this->get_clock(), 500,
-      "%s | 콘=%zu (L=%.1f R=%.1f B=%.1f) | 목표=(%.2f,%.2f) %.1f도 | 속도=(%.2f,%.2f)",
-      state, track_cones_.size(), left_score, right_score, track_bias_,
+      "%s | 콘=%zu(L=%d R=%d 굴곡=%.2f) L1(%.2f,%.2f) R1(%.2f,%.2f) 2=(%d,%d) | 목표=(%.2f,%.2f) %.1f도 | 속도=(%.2f,%.2f)",
+      state, cones_.size(), local_left, local_right, wall_bend,
+      l1x, l1y, r1x, r1y, l2_idx ? 1 : 0, r2_idx ? 1 : 0,
       target_x, target_y, heading * 180.0 / M_PI, cmd_v, cmd_w);
   }
 
-  void cluster_track_cones(const sensor_msgs::msg::LaserScan & scan)
+  void publish_cmd(const rclcpp::Time & now, double v, double w)
+  {
+    geometry_msgs::msg::TwistStamped cmd;
+    cmd.header.stamp = now;
+    cmd.header.frame_id = "base_link";
+    cmd.twist.linear.x = v;
+    cmd.twist.angular.z = w;
+    cmd_pub_->publish(cmd);
+  }
+
+  std::optional<std::size_t> find_near_side_cone(bool left) const
+  {
+    std::optional<std::size_t> best;
+    double best_d = std::numeric_limits<double>::max();
+
+    // 1차: 전방(x >= 0.02m)에서 가장 가까운 좌/우 콘
+    for (std::size_t i = 0; i < cones_.size(); ++i) {
+      const auto & c = cones_[i];
+      if (c.x < 0.02 || c.x > 0.65) { continue; }
+      if (left && (c.y < 0.08 || c.y > 0.50)) { continue; }
+      if (!left && (c.y > -0.08 || c.y < -0.50)) { continue; }
+      const double d = std::hypot(c.x, c.y);
+      if (d < best_d) {
+        best_d = d;
+        best = i;
+      }
+    }
+    if (best) { return best; }
+
+    // 2차: 코너 도중 바로 옆(x in [-0.08, 0.02])에 걸친 콘 보조 탐색
+    for (std::size_t i = 0; i < cones_.size(); ++i) {
+      const auto & c = cones_[i];
+      if (c.x < roi_x_min_ || c.x > 0.65) { continue; }
+      if (left && (c.y < 0.08 || c.y > 0.50)) { continue; }
+      if (!left && (c.y > -0.08 || c.y < -0.50)) { continue; }
+      const double d = std::hypot(c.x, c.y);
+      if (d < best_d) {
+        best_d = d;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  std::optional<std::size_t> find_next_wall_cone(
+    std::size_t base_idx,
+    const std::optional<std::size_t> & opp_idx) const
+  {
+    const Point & base = cones_[base_idx];
+    std::optional<std::size_t> best;
+    double best_cost = std::numeric_limits<double>::max();
+
+    for (std::size_t i = 0; i < cones_.size(); ++i) {
+      if (i == base_idx || (opp_idx && i == *opp_idx)) { continue; }
+      const Point & cand = cones_[i];
+      const double dx = cand.x - base.x;
+      const double dy = cand.y - base.y;
+      const double d = std::hypot(dx, dy);
+
+      // 앞뒤 콘 간격 40cm 기준 (오차 감안 22~55cm, 전방 방향만 허용)
+      if (d < 0.22 || d > 0.55) { continue; }
+      if (dx < 0.0) { continue; }
+      // 반대쪽 벽 기준 콘과 너무 가까우면 반대쪽 벽 콘이므로 제외
+      if (opp_idx) {
+        const Point & opp = cones_[*opp_idx];
+        if (std::hypot(cand.x - opp.x, cand.y - opp.y) < 0.34) { continue; }
+      }
+
+      const double cost = std::abs(d - 0.40) + 0.25 * std::max(0.0, -dx);
+      if (cost < best_cost) {
+        best_cost = cost;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  double compute_cone_clearance_bias() const
+  {
+    double bias = 0.0;
+    for (const auto & c : cones_) {
+      if (c.x < 0.0 || c.x > 0.45) { continue; }
+      const double d = std::hypot(c.x, c.y);
+      if (d < cone_clearance_) {
+        const double ratio = (cone_clearance_ - d) / cone_clearance_;
+        bias += (c.y >= 0.0) ? -0.45 * ratio : 0.45 * ratio;
+      }
+    }
+    return std::clamp(bias, -0.45, 0.45);
+  }
+
+  void cluster_local_cones(const sensor_msgs::msg::LaserScan & scan)
   {
     pts_.clear();
     all_cones_.clear();
     track_cones_.clear();
-    rear_blocked_ = false;
-    front_wall_ahead_ = false;
+    cones_.clear();
 
+    // 1) 전방+측면(r <= 1.50m, x >= -0.18m) 스캔 수집
     for (std::size_t i = 0; i < scan.ranges.size(); ++i) {
       const float r = scan.ranges[i];
-      if (!std::isfinite(r) || r < 0.14f || r > static_cast<float>(wide_max_r_ + 0.10)) { continue; }
+      if (!std::isfinite(r) || r < 0.14f || r > 1.50f) { continue; }
       const double th = scan.angle_min + static_cast<double>(i) * scan.angle_increment;
       const double x = r * std::cos(th) - 0.032;
       const double y = r * std::sin(th);
-      if (x <= -0.16 && x >= -0.32 && std::abs(y) < 0.18) {
-        rear_blocked_ = true;
-      }
-      if (x >= -0.05 && std::hypot(x, y) <= wide_max_r_) {
+      if (x >= -0.18) {
         pts_.push_back({x, y});
       }
     }
@@ -550,108 +527,87 @@ private:
 
       const double width = std::hypot(
         pts_[i - 1].x - pts_[start].x, pts_[i - 1].y - pts_[start].y);
-      double sx = 0.0;
-      double sy = 0.0;
-      for (std::size_t k = start; k < i; ++k) {
-        sx += pts_[k].x;
-        sy += pts_[k].y;
-      }
-      const double inv = 1.0 / static_cast<double>(i - start);
-      const double cx = sx * inv;
-      const double cy = sy * inv;
-
       if (width <= max_cone_width_) {
-        all_cones_.push_back({cx, cy});
-      } else if (width >= 0.25 && cx >= 0.15 && cx <= 0.55 && std::abs(cy) < 0.22) {
-        // 정면 가까이 넓은 벽/박스/공기청정기 감지 (끝점 판정용)
-        front_wall_ahead_ = true;
+        double sx = 0.0;
+        double sy = 0.0;
+        for (std::size_t k = start; k < i; ++k) {
+          sx += pts_[k].x;
+          sy += pts_[k].y;
+        }
+        const double inv = 1.0 / static_cast<double>(i - start);
+        all_cones_.push_back({sx * inv, sy * inv});
       }
       start = i;
     }
 
     if (all_cones_.empty()) { return; }
 
+    // 2) 로봇 주변(r <= 0.78m)에서 0.68m 간격으로 이어진 실제 트랙 콘만 연결 성분으로 추출
     std::vector<bool> visited(all_cones_.size(), false);
     std::queue<std::size_t> q;
     for (std::size_t i = 0; i < all_cones_.size(); ++i) {
-      if (std::hypot(all_cones_[i].x, all_cones_[i].y) <= 0.65) {
+      if (std::hypot(all_cones_[i].x, all_cones_[i].y) <= 0.78) {
         visited[i] = true;
         q.push(i);
       }
     }
-
-    if (q.empty()) {
-      std::size_t best_i = 0;
-      double best_d = std::numeric_limits<double>::max();
-      for (std::size_t i = 0; i < all_cones_.size(); ++i) {
-        const double d = std::hypot(all_cones_[i].x, all_cones_[i].y);
-        if (d < best_d) {
-          best_d = d;
-          best_i = i;
-        }
-      }
-      visited[best_i] = true;
-      q.push(best_i);
-    }
-
     while (!q.empty()) {
       const std::size_t u = q.front();
       q.pop();
       track_cones_.push_back(all_cones_[u]);
       for (std::size_t v = 0; v < all_cones_.size(); ++v) {
         if (visited[v]) { continue; }
-        const double d = std::hypot(
-          all_cones_[u].x - all_cones_[v].x, all_cones_[u].y - all_cones_[v].y);
-        if (d <= connect_dist_) {
+        if (std::hypot(all_cones_[u].x - all_cones_[v].x, all_cones_[u].y - all_cones_[v].y) <= 0.68) {
           visited[v] = true;
           q.push(v);
         }
       }
     }
+
+    // 3) 게이트(M1->M2) 계산에는 근거리 ROI 안의 트랙 콘만 사용 (건너편 트랙 오인식 차단)
+    for (const auto & c : track_cones_) {
+      if (c.x >= roi_x_min_ && c.x <= roi_x_max_ && std::abs(c.y) <= roi_y_max_) {
+        cones_.push_back(c);
+      }
+    }
   }
 
-  double min_x_ = 0.10;
-  double max_x_ = 0.75;
-  double max_y_ = 0.52;
-  double wide_max_r_ = 1.05;
-  double connect_dist_ = 0.55;
-  double cluster_dist_ = 0.15;
+  double roi_x_min_ = -0.08;
+  double roi_x_max_ = 0.92;
+  double roi_y_max_ = 0.55;
+  double cluster_dist_ = 0.14;
   double max_cone_width_ = 0.18;
   double track_half_width_ = 0.25;
 
-  double speed_ = 0.22;
-  double kp_ = 2.2;
-  double max_angular_ = 1.75;
-  double corner_detect_x_ = 0.34;
-  double corner_corridor_y_ = 0.11;
-  double front_stop_dist_ = 0.23;
+  double max_speed_ = 0.20;
+  double min_curve_speed_ = 0.07;
+  double max_angular_ = 1.55;
+  double heading_gain_ = 1.65;
   double cone_clearance_ = 0.20;
+  double blocker_x_ = 0.30;
   double angular_trim_ = 0.06;
+  double start_entry_sec_ = 0.8;
 
-  rclcpp::Time start_time_;
-  int corner_turn_dir_ = 0;
-  bool corner_repositioning_ = false;
-  double reposition_time_ = 0.0;
-  bool rear_blocked_ = false;
-  bool front_wall_ahead_ = false;
+  bool has_first_scan_ = false;
+  int corner_dir_ = 0;
+  int corner_turn_ticks_ = 0;
+  int corner_cooldown_ticks_ = 0;
+  int no_next_gate_ticks_ = 0;
   bool finished_ = false;
-  const char * finish_reason_ = "";
-  int gate_seen_ticks_ = 0;
+  int valid_ticks_ = 0;
   double no_cone_time_ = 0.0;
-  double dead_end_time_ = 0.0;
-  int last_corner_dir_ = 0;
-  double turned_angle_ = 0.0;
-  rclcpp::Time corner_release_time_;
-  double track_bias_ = 0.0;
   double prev_v_ = 0.0;
   double prev_w_ = 0.0;
+  double curve_hint_ = 0.0;
 
   std::vector<Point> pts_;
   std::vector<Point> all_cones_;
   std::vector<Point> track_cones_;
+  std::vector<Point> cones_;
 
   sensor_msgs::msg::LaserScan::ConstSharedPtr latest_scan_;
   rclcpp::Time last_scan_time_;
+  rclcpp::Time first_scan_time_;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
   rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr cmd_pub_;
   rclcpp::TimerBase::SharedPtr timer_;
