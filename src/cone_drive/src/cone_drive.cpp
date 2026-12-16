@@ -37,11 +37,11 @@ public:
     this->declare_parameter("max_cone_width", 0.18);   // 콘 1개 최대 폭 (m, 벽/의자 제외)
     this->declare_parameter("track_half_width", 0.25); // 도로 반폭 (m, 좌우 50cm 기준)
 
-    // 주행 제어 파라미터 (최고속도 모드)
+    // 주행 제어 파라미터 (기록 단축 고속 모드)
     this->declare_parameter("max_speed", 0.22);        // 직선 최고 속도 (m/s, Burger 최대치)
-    this->declare_parameter("min_curve_speed", 0.10);  // 커브 최소 전진 속도 (m/s)
-    this->declare_parameter("max_angular", 2.20);      // 최대 회전 각속도 (rad/s)
-    this->declare_parameter("heading_gain", 1.90);     // 조향 P 게인
+    this->declare_parameter("min_curve_speed", 0.14);  // 커브 최소 전진 속도 (m/s)
+    this->declare_parameter("max_angular", 2.45);      // 최대 회전 각속도 (rad/s)
+    this->declare_parameter("heading_gain", 2.10);     // 조향 P 게인
     this->declare_parameter("cone_clearance", 0.20);   // 콘 밑판(14cm) 근접 회피 반경 (m)
     this->declare_parameter("blocker_x", 0.30);        // 정면 코너 외벽 감지 거리 (m)
     this->declare_parameter("wall_turn_dist", 0.45);   // 정면 방 벽(폭>35cm) 회피 시작 거리 (m)
@@ -175,13 +175,13 @@ private:
       }
     }
 
-    // 완주 정지 판정 (최소 5초 주행 후 전방 콘이 1.2초간 완전히 없을 때)
+    // 완주 정지 판정 (최소 5초 주행 후 전방 콘이 0.8초간 완전히 없을 때)
     if (forward_cones > 0) {
       ++valid_ticks_;
       no_cone_time_ = 0.0;
     } else if (valid_ticks_ >= 100) {
       no_cone_time_ += 0.05;
-      if (no_cone_time_ >= 1.20) {
+      if (no_cone_time_ >= 0.80) {
         finished_ = true;
         publish_stop();
         RCLCPP_INFO(this->get_logger(), "완주 정지! (전방 콘 없음)");
@@ -345,14 +345,14 @@ private:
       ((no_next_gate_ticks_ >= 2) &&
       (std::abs(curve_hint_) > 0.06 || std::abs(local_left - local_right) >= 2)))));
 
-    // 코너 회전 유지 조건: 최소 0.30초(6틱), 최대 0.90초(18틱, 약 90도) 엄격 제한
+    // 코너 회전 유지 조건: 최소 0.25초(5틱), 최대 0.75초(15틱, 약 92도) 빠른 코너 탈출
     bool in_corner_turn = false;
     if (corner_dir_ != 0) {
-      const bool hit_max = (corner_turn_ticks_ >= 18) && (raw_wall_front_ >= wall_stop_dist_ + 0.04);
-      if (hit_max || (corner_turn_ticks_ >= 6 && corridor_aligned)) {
+      const bool hit_max = (corner_turn_ticks_ >= 15) && (raw_wall_front_ >= wall_stop_dist_ + 0.04);
+      if (hit_max || (corner_turn_ticks_ >= 5 && corridor_aligned)) {
         corner_dir_ = 0;
         corner_turn_ticks_ = 0;
-        corner_cooldown_ticks_ = 20;  // 1.0초간 새 통로로 직진 진입 보장
+        corner_cooldown_ticks_ = 16;  // 0.8초간 새 통로로 고속 진입 보장
         curve_hint_ = 0.0;
       } else {
         in_corner_turn = true;
@@ -380,7 +380,7 @@ private:
       }
       ++reverse_ticks_;
       target_v = 0.0;
-      raw_w = static_cast<double>(reverse_dir_) * 1.85;
+      raw_w = static_cast<double>(reverse_dir_) * 2.15;
       target_x = 0.25;
       target_y = static_cast<double>(reverse_dir_) * 0.30;
       heading = std::atan2(target_y, target_x);
@@ -398,6 +398,9 @@ private:
           ((visited_left == 0 && visited_right >= 1) || (visited_right == 0 && visited_left >= 1));
         if (one_side_visited && (wall_ahead || visited_left >= 2 || visited_right >= 2)) {
           corner_dir_ = (visited_left < visited_right) ? 1 : -1;
+        } else if (wall_ahead && std::abs(curve_hint_) > 0.05) {
+          // 벽 감지 시 직전 커브 굴곡 방향을 우선 유지해 좌<->우 왕복 시간 손실 방지
+          corner_dir_ = (curve_hint_ >= 0.0) ? 1 : -1;
         } else if (min_blocker_x < blocker_x_ && std::abs(blocker_y) > 0.04) {
           corner_dir_ = (blocker_y >= 0.0) ? -1 : 1;
         } else if (std::abs(gate_asym) > 0.08) {
@@ -414,9 +417,9 @@ private:
         corner_turn_ticks_ = 0;
       }
       ++corner_turn_ticks_;
-      // 정면 벽(<=0.34m) 또는 초근접 콘(<=0.20m) 앞에서는 전진 완전 차단(0.0m/s)
-      target_v = (raw_wall_front_ < wall_stop_dist_ || min_blocker_x < 0.20) ? 0.0 : 0.10;
-      raw_w = static_cast<double>(corner_dir_) * 1.75;
+      // 정면 벽(<=0.34m) 또는 초근접 콘(<=0.20m) 앞에서는 전진 완전 차단(0.0m/s), 그 외 고속 호 회전
+      target_v = (raw_wall_front_ < wall_stop_dist_ || min_blocker_x < 0.20) ? 0.0 : 0.13;
+      raw_w = static_cast<double>(corner_dir_) * 2.15;
       target_x = 0.28;
       target_y = static_cast<double>(corner_dir_) * 0.28;
       heading = std::atan2(target_y, target_x);
@@ -452,29 +455,30 @@ private:
         const double curvature = 2.0 * target_y / dist2;
         heading = std::atan2(target_y, target_x) + avoid_bias + bend_ff;
 
-        const double abs_h = std::max(std::abs(heading), 1.4 * std::abs(wall_bend));
-        if (abs_h <= 0.18) {
+        // 18도(0.32rad) 이하 완만 커브는 최고속도 0.22m/s 유지, 급커브만 최소 감속
+        const double abs_h = std::abs(heading);
+        if (abs_h <= 0.32) {
           target_v = max_speed_;
-        } else if (abs_h >= 0.72) {
-          target_v = 0.08;
+        } else if (abs_h >= 0.80) {
+          target_v = 0.10;
         } else {
-          const double ratio = (abs_h - 0.18) / (0.72 - 0.18);
+          const double ratio = (abs_h - 0.32) / (0.80 - 0.32);
           target_v = max_speed_ - ratio * (max_speed_ - min_curve_speed_);
         }
         raw_w = std::clamp(
           target_v * curvature + heading_gain_ * heading,
           -max_angular_, max_angular_);
       } else {
-        target_v = 0.16;
+        target_v = 0.20;
         raw_w = 0.0;
         curve_hint_ *= 0.85;
-        state = "전방 탐색 저속직진";
+        state = "전방 탐색 고속직진";
       }
     }
 
-    const double cmd_v = (target_v == 0.0) ? 0.0 : (0.78 * target_v + 0.22 * prev_v_);
+    const double cmd_v = (target_v == 0.0) ? 0.0 : (0.88 * target_v + 0.12 * prev_v_);
     const double trim = (cmd_v > 0.05) ? angular_trim_ : 0.0;
-    const double cmd_w = std::clamp(0.78 * raw_w + 0.22 * prev_w_ + trim, -max_angular_, max_angular_);
+    const double cmd_w = std::clamp(0.88 * raw_w + 0.12 * prev_w_ + trim, -max_angular_, max_angular_);
     prev_v_ = cmd_v;
     prev_w_ = cmd_w;
 
@@ -696,9 +700,9 @@ private:
   double track_half_width_ = 0.25;
 
   double max_speed_ = 0.22;
-  double min_curve_speed_ = 0.10;
-  double max_angular_ = 2.20;
-  double heading_gain_ = 1.90;
+  double min_curve_speed_ = 0.14;
+  double max_angular_ = 2.45;
+  double heading_gain_ = 2.10;
   double cone_clearance_ = 0.20;
   double blocker_x_ = 0.30;
   double wall_turn_dist_ = 0.45;
